@@ -2,7 +2,13 @@ import re
 import streamlit as st
 from groq import Groq
 from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api._errors import TranscriptsDisabled, NoTranscriptFound
+from youtube_transcript_api._errors import (
+    TranscriptsDisabled,
+    NoTranscriptFound,
+    VideoUnplayable,
+    RequestBlocked,
+    IpBlocked,
+)
 
 # Page configuration
 st.set_page_config(page_title="YouTube AI Summarizer", page_icon="🎥", layout="centered")
@@ -49,15 +55,20 @@ def extract_video_id(url: str) -> str | None:
 
 
 def fetch_transcript(video_id: str) -> str:
-    """Fetches the English transcript text using youtube-transcript-api."""
+    """Fetches any available transcript and translates/uses English if present."""
     ytt_api = YouTubeTranscriptApi()
-    fetched = ytt_api.fetch(video_id, languages=["en", "en-US", "en-GB"])
+    transcript_list = ytt_api.list(video_id)
+    try:
+        transcript = transcript_list.find_transcript(["en", "en-US", "en-GB"])
+    except NoTranscriptFound:
+        # Grab the first available language if English isn't listed
+        transcript = next(iter(transcript_list))
+    fetched = transcript.fetch()
     return " ".join(snippet.text for snippet in fetched)
 
 
 def generate_summary(client: Groq, transcript: str, model: str) -> str:
     """Generates a structured Overview, Key Points, and Conclusion."""
-    # Trim very long transcripts (~24,000 chars) to stay safely inside free-tier token-per-minute limits
     trimmed_transcript = transcript[:24000]
 
     prompt = f"""
@@ -117,47 +128,62 @@ def ask_followup(client: Groq, transcript: str, chat_history: list, question: st
 # Main Input Section
 youtube_url = st.text_input("YouTube Video URL", placeholder="https://www.youtube.com/watch?v=...")
 
+with st.expander("📋 Optional: Paste Transcript Manually (Use if Streamlit Cloud is blocked by YouTube)"):
+    manual_transcript = st.text_area(
+        "Paste transcript text here",
+        height=150,
+        placeholder="Open the video on YouTube -> click '...more' -> 'Show transcript' -> copy and paste here...",
+    )
+
 if st.button("Summarize Video ✨", type="primary", use_container_width=True):
     if not api_key.strip():
         st.error("Please enter your Groq API Key in the left sidebar first.")
-    elif not youtube_url.strip():
-        st.warning("Please paste a YouTube video link.")
+    elif not youtube_url.strip() and not manual_transcript.strip():
+        st.warning("Please paste a YouTube video link or paste the transcript text.")
     else:
-        vid_id = extract_video_id(youtube_url.strip())
-        if not vid_id:
+        vid_id = extract_video_id(youtube_url.strip()) if youtube_url.strip() else ""
+        if youtube_url.strip() and not vid_id:
             st.error("Invalid YouTube URL. Please check the link and try again.")
         else:
-            with st.spinner("Fetching transcript and generating summary..."):
+            with st.spinner("Processing and generating summary..."):
                 try:
-                    transcript_text = fetch_transcript(vid_id)
+                    # Use manual transcript if provided; otherwise fetch from YouTube
+                    if manual_transcript.strip():
+                        transcript_text = manual_transcript.strip()
+                    else:
+                        transcript_text = fetch_transcript(vid_id)
+
                     client = Groq(api_key=api_key.strip())
                     summary_text = generate_summary(client, transcript_text, model_choice)
 
-                    # Save results and reset previous chat history for the new video
                     st.session_state.video_id = vid_id
                     st.session_state.transcript = transcript_text
                     st.session_state.summary = summary_text
                     st.session_state.chat_history = []
                 except (TranscriptsDisabled, NoTranscriptFound):
-                    st.error("Captions/subtitles are disabled or unavailable for this video.")
+                    st.error("Captions are disabled for this video. Try pasting the transcript manually above.")
+                except (VideoUnplayable, RequestBlocked, IpBlocked):
+                    st.error(
+                        "YouTube blocked Streamlit's cloud server IP or this video is region-restricted in the US. "
+                        "Open the expander above and paste the transcript manually to summarize it!"
+                    )
                 except Exception as e:
                     st.error(f"Something went wrong: {e}")
 
 # Display Video Preview, Summary & Follow-Up Chat
 if st.session_state.summary:
     st.divider()
-    st.video(f"https://www.youtube.com/watch?v={st.session_state.video_id}")
+    if st.session_state.video_id:
+        st.video(f"https://www.youtube.com/watch?v={st.session_state.video_id}")
     st.markdown(st.session_state.summary)
 
     st.divider()
     st.subheader("💬 Ask Follow-up Questions")
 
-    # Render previous Q&A messages
     for msg in st.session_state.chat_history:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
 
-    # Chat input for follow-up questions
     if user_question := st.chat_input("Ask anything about this video..."):
         if not api_key.strip():
             st.error("Please enter your Groq API Key in the sidebar.")
@@ -180,4 +206,5 @@ if st.session_state.summary:
                         st.markdown(reply)
                         st.session_state.chat_history.append({"role": "assistant", "content": reply})
                     except Exception as e:
+                        st.error(f"Error answering question: {e}")
                         st.error(f"Error answering question: {e}")
